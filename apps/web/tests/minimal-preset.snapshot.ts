@@ -46,7 +46,7 @@ describe('minimal agent preset', () => {
     if (failures.length > 1) throw new AggregateError(failures, 'minimal preset smoke teardown failed')
   })
 
-  it('sends the exact RL prompt and schemas, then executes the persistent shell and editor', async () => {
+  it('sends the exact RL prompt and schemas, then executes the platform shell and editor', async () => {
     agentHandle.agent.followup(createUserMessage({
       content: [{ type: 'text', text: PROMPT }],
       source: { kind: 'user' },
@@ -63,23 +63,48 @@ describe('minimal agent preset', () => {
     expect(presetFileSystem?.sandboxMode).toBeUndefined()
     expect(scaffold.ctx.agentPresets.serviceFor(agentHandle.agent, 'compaction')).toBeUndefined()
 
+    const text = (result: Awaited<ReturnType<typeof scaffold.ctx.tools.execute>>): string => result.content
+      .filter(block => block.type === 'text')
+      .map(block => block.text)
+      .join('')
+      .replaceAll(scaffold.workspaceCwd, '{{cwd}}')
+      // win32 renders native separators; normalize for the platform-independent expectations below.
+      .replaceAll('\\', '/')
+      .trimEnd()
+
+    const onWindows = process.platform === 'win32'
     const stateDir = join(scaffold.workspaceCwd, 'persistent-state')
     await mkdir(stateDir)
     const signal = new AbortController().signal
-    await scaffold.ctx.tools.execute({
-      signal,
-      callId: CallId('minimal-bash-state-setup'),
-      name: 'bash',
-      arguments: { command: `cd ${JSON.stringify(stateDir)} && export DSH_MINIMAL_STATE=PERSISTED` },
-      agent: agentHandle.agent,
-    })
-    const bash = await scaffold.ctx.tools.execute({
-      signal,
-      callId: CallId('minimal-bash-state-read'),
-      name: 'bash',
-      arguments: { command: 'printf \'%s:%s\n\' "$DSH_MINIMAL_STATE" "$PWD"' },
-      agent: agentHandle.agent,
-    })
+    // The shell segment pins the platform gate: POSIX keeps the persistent
+    // bash PTY, win32 composes the per-call pwsh executor instead.
+    let shellText: string
+    if (onWindows) {
+      const pwsh = await scaffold.ctx.tools.execute({
+        signal,
+        callId: CallId('minimal-pwsh-workdir'),
+        name: 'pwsh',
+        arguments: { command: 'Write-Output ("CWD:" + (Get-Location).Path)', workdir: stateDir, description: 'Print the working directory' },
+        agent: agentHandle.agent,
+      })
+      shellText = text(pwsh)
+    } else {
+      await scaffold.ctx.tools.execute({
+        signal,
+        callId: CallId('minimal-bash-state-setup'),
+        name: 'bash',
+        arguments: { command: `cd ${JSON.stringify(stateDir)} && export DSH_MINIMAL_STATE=PERSISTED` },
+        agent: agentHandle.agent,
+      })
+      const bash = await scaffold.ctx.tools.execute({
+        signal,
+        callId: CallId('minimal-bash-state-read'),
+        name: 'bash',
+        arguments: { command: 'printf \'%s:%s\n\' "$DSH_MINIMAL_STATE" "$PWD"' },
+        agent: agentHandle.agent,
+      })
+      shellText = text(bash)
+    }
     const seedPath = join(scaffold.workspaceCwd, 'preset-smoke.txt')
     await writeFile(seedPath, 'MINIMAL_EDITOR_OK\n')
     const editor = await scaffold.ctx.tools.execute({
@@ -90,29 +115,22 @@ describe('minimal agent preset', () => {
       agent: agentHandle.agent,
     })
 
-    const text = (result: typeof bash): string => result.content
-      .filter(block => block.type === 'text')
-      .map(block => block.text)
-      .join('')
-      .replaceAll(scaffold.workspaceCwd, '{{cwd}}')
-      .trimEnd()
-
+    expect({
+      tools: requestHeader.tools?.map(tool => tool.name),
+      shell: shellText,
+    }).toEqual({
+      tools: [onWindows ? 'pwsh' : 'bash', 'str_replace_editor'],
+      shell: onWindows ? 'CWD:{{cwd}}/persistent-state' : 'PERSISTED:{{cwd}}/persistent-state',
+    })
     expect({
       prompt: requestHeader.system,
-      tools: requestHeader.tools?.map(tool => tool.name),
-      bash: text(bash),
       editor: text(editor),
     }).toMatchInlineSnapshot(`
       {
-        "bash": "PERSISTED:{{cwd}}/persistent-state",
         "editor": "Here's the content of {{cwd}}/preset-smoke.txt with line numbers (which has a total of 2 lines):
            1  MINIMAL_EDITOR_OK
            2",
         "prompt": "You are a helpful software engineer assistant.",
-        "tools": [
-          "bash",
-          "str_replace_editor",
-        ],
       }
     `)
     expect(requestHeader.tools?.toSorted((left, right) => left.name.localeCompare(right.name)))

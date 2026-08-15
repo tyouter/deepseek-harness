@@ -6,8 +6,9 @@
  * the REAL shipped bundle layers (dsh-base + dsh-web-app resolved from the
  * app installation anchor) through the boot's patch algorithm and pins the
  * effective per-platform roster, the preset-level gates that keep tool-bash
- * out of win32 sessions and tool-pwsh out of POSIX sessions, and the
- * cold-start resolution closure for the pwsh rows' bare plugin names.
+ * out of win32 sessions and tool-pwsh out of POSIX sessions (minimal's PTY
+ * stack included), and the cold-start resolution closure for the pwsh rows'
+ * bare plugin names.
  */
 
 import { afterEach, describe, expect, it } from 'vitest'
@@ -122,16 +123,35 @@ describe('shipped agent presets gate both shell tools by platform', () => {
     }
   })
 
-  it('minimal mounts no shell tool row at all (its shell is the PTY stack)', () => {
+  it('minimal keeps its persistent PTY stack on POSIX and swaps in tool-pwsh on win32', () => {
     const entries: unknown = yaml.load(
       readFileSync(join(presetRoot, 'minimal', 'agent.cordis.yml'), 'utf8'),
       { schema: entryListSchema },
     )
     if (!Array.isArray(entries)) throw new TypeError('minimal preset must parse to an entry array')
-    for (const id of ['tool-bash', 'tool-pwsh']) {
-      expect(entries.some(entry => (
-        typeof entry === 'object' && entry !== null && (entry as Record<string, unknown>).id === id
-      )), `${id} must be absent from minimal`).toBe(false)
+    const byId = new Map(entries.map(entry => [(entry as Record<string, unknown>).id, entry as Record<string, unknown>]))
+    // The PTY stack is a nested group, and every row in it gates itself:
+    // win32 has no terminal inspector for the stack to run on.
+    const shell = byId.get('persistent-shell')
+    if (shell === undefined || !Array.isArray(shell.config)) {
+      throw new TypeError('minimal preset must carry the persistent-shell group')
     }
+    const ptyRows = shell.config as Record<string, unknown>[]
+    expect(ptyRows.map(row => row.id)).toEqual(['pty', 'terminal-bash', 'persistent-bash'])
+    for (const row of ptyRows) {
+      expect(row.disabled).toMatchObject({ __jsExpr: expect.any(String) as string })
+      const expression = (row.disabled as { __jsExpr: string }).__jsExpr
+      expect(Boolean(evaluate({ process: { platform: 'win32' } }, expression)), `${String(row.id)} on win32`).toBe(true)
+      expect(Boolean(evaluate({ process: { platform: 'linux' } }, expression)), `${String(row.id)} on linux`).toBe(false)
+    }
+    // The win32 replacement is the same row the other presets gate; minimal
+    // still mounts no ordinary tool-bash row.
+    expect(byId.has('tool-bash'), 'tool-bash must stay absent from minimal').toBe(false)
+    const pwsh = byId.get('tool-pwsh')
+    if (pwsh === undefined) throw new TypeError('minimal preset must mount tool-pwsh')
+    expect(pwsh.disabled).toMatchObject({ __jsExpr: expect.any(String) as string })
+    const expression = (pwsh.disabled as { __jsExpr: string }).__jsExpr
+    expect(Boolean(evaluate({ process: { platform: 'win32' } }, expression)), 'tool-pwsh on win32').toBe(false)
+    expect(Boolean(evaluate({ process: { platform: 'linux' } }, expression)), 'tool-pwsh on linux').toBe(true)
   })
 })

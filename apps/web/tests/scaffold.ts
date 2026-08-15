@@ -701,13 +701,18 @@ export function fixtureUserPrompts(fixtureText: string): string[] {
  * @returns the realized fixture text.
  */
 export function realizeSeedFixture(scaffold: WebScaffold, fixtureText: string, id: string): string {
+  // The placeholder sits inside JSON strings, so a win32 path must enter
+  // JSON-escaped — raw backslashes would break both JSON.parse below and the
+  // line-wise parse in `seedSession`. POSIX paths carry no backslashes and
+  // the escaped form is identical, so this is a no-op there.
+  const escaped = scaffold.workspaceCwd.replaceAll('\\', '\\\\')
   const realized = fixtureText
     .split('{{sessionId}}').join(id)
-    .split('{{cwd}}').join(scaffold.workspaceCwd)
+    .split('{{cwd}}').join(escaped)
   const fixtureCwd = (JSON.parse(realized.split('\n', 1)[0]!) as { cwd?: string }).cwd
   return fixtureCwd === undefined
     ? realized
-    : realized.split(fixtureCwd).join(scaffold.workspaceCwd)
+    : realized.split(fixtureCwd.replaceAll('\\', '\\\\')).join(escaped)
 }
 
 export async function seedSession(
